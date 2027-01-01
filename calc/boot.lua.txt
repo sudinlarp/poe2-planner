@@ -1,6 +1,20 @@
 -- Starts Path of Building without a window, on plain Lua 5.1. __file(name) gives the text of one of its files, or nil.
 jit = { opt = { start = function() end }, off = function() end, on = function() end, version_num = 0, arch = "wasm" }
 arg = {}
+-- Path of Building is made for LuaJIT, where %s takes any value; here it only takes text and numbers
+local format = string.format
+function string.format(s, ...)
+	local n = select("#", ...)
+	for i = 1, n do
+		local t = type((select(i, ...)))
+		if t ~= "string" and t ~= "number" then
+			local a = { ... }
+			for j = i, n do t = type(a[j]) if t ~= "string" and t ~= "number" then a[j] = tostring(a[j]) end end
+			return format(s, unpack(a, 1, n))
+		end
+	end
+	return format(s, ...)
+end
 local function clean(name) return (name:gsub("\\", "/"):gsub("^%./", ""):gsub("//+", "/")) end
 local real = { open = io.open }
 function loadfile(name)
