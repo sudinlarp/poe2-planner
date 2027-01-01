@@ -1,0 +1,47 @@
+-- Starts Path of Building without a window, on plain Lua 5.1. __file(name) gives the text of one of its files, or nil.
+jit = { opt = { start = function() end }, off = function() end, on = function() end, version_num = 0, arch = "wasm" }
+arg = {}
+local function clean(name) return (name:gsub("\\", "/"):gsub("^%./", ""):gsub("//+", "/")) end
+local real = { open = io.open }
+function loadfile(name)
+	local text = __file(clean(name))
+	if not text then return nil, "cannot open " .. name end
+	return loadstring(text, "@" .. name)
+end
+function dofile(name)
+	local r = assert(loadfile(name))()
+	if name == "Launch.lua" then collectgarbage("setpause", 160) launch.CheckForUpdate = function() end end   -- nothing is downloaded
+	return r
+end
+function io.open(name, mode)
+	local text = (mode or "r"):find("r") and __file(clean(name))
+	if not text then return nil, name .. ": No such file or directory" end
+	local at = 1
+	local f = {}
+	function f:read(what)
+		if type(what) == "string" and what:find("a") then local r = text:sub(at) at = #text + 1 return r end
+		if at > #text then return nil end
+		local e = text:find("\n", at, true) or #text + 1
+		local r = text:sub(at, e - 1) at = e + 1 return r
+	end
+	function f:lines() return function() return f:read("*l") end end
+	function f:close() end
+	return f
+end
+io.read = function() end
+os.getenv = function() end
+local function u8(name) return function(...) return string[name](...) end end
+package.preload["lua-utf8"] = function()
+	return { gsub = u8 "gsub", match = u8 "match", find = u8 "find", sub = u8 "sub", reverse = u8 "reverse", len = u8 "len", char = u8 "char",
+		next = function(s, i, d) i = (i or 0) + (d or 1) if i >= 1 and i <= #s + 1 then return i end end }
+end
+table.insert(package.loaders, 2, function(name)
+	local path = name:gsub("%.", "/")
+	for _, p in ipairs { path .. ".lua", path .. "/init.lua" } do
+		local text = __file(p)
+		if text then return assert(loadstring(text, "@" .. p)) end
+	end
+	return "\n\tno file " .. path
+end)
+print = print or function() end
+package.preload["sha2"] = function() return {} end   -- only used to sign in to pathofexile.com, which this copy never does

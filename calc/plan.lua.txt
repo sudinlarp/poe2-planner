@@ -1,0 +1,162 @@
+-- Tests Iva's gear and the next upgrades on one build, inside Path of Building. Same checks as the PC version.
+-- __arg(n): 1 = the build as XML, 2 = Iva's items and tree as JSON. __tell(done, total) reports progress.
+print = function() end
+ConPrintf = print
+local json = require("dkjson")
+local SKILL, DAMAGE = "Elemental Weakness", "Dark Consequences"
+
+local function kids(node, elem)
+	local out = {}
+	for _, c in ipairs(node or {}) do if type(c) == "table" and c.elem == elem then out[#out + 1] = c end end
+	return out
+end
+local function active(node, elem, attr)          -- the set in use, or the node itself in old saves
+	local sets = kids(node, elem)
+	for _, s in ipairs(sets) do if s.attrib.id == node.attrib[attr] then return s end end
+	return sets[1] or node
+end
+local function text(node) for _, c in ipairs(node) do if type(c) == "string" then return c end end return "" end
+local function ids(list) local t = {} for id in list:gmatch("%d+") do t[id] = true end return t end
+local function name(raw) return (raw:match("^%s*[^\n]*\n([^\n]*)") or ""):match("^%s*(.-)%s*$") end
+local function unique(raw) return raw:match("^%s*(%S+ %S+)") and raw:match("^%s*(%S+ %S+)"):upper() == "RARITY: UNIQUE" end
+
+local function load(xml, group)
+	__mainObject__.promptMsg = nil
+	loadBuildFromXML(xml, "me")
+	if __mainObject__.promptMsg then error("PoB could not open this build: " .. tostring(__mainObject__.promptMsg):sub(1, 200), 0) end
+	if group then
+		build.mainSocketGroup = group
+		build.skillsTab.socketGroupList[group].mainActiveSkill = 2
+	end
+	-- what patch 1.0.1 changed on Iva's tree, when this PoB data is older than that
+	local burn, fix = build.spec.tree.nodes[35324], {}
+	local have = build.spec.allocNodes
+	if burn and not table.concat(burn.sd or {}, "\n"):find("Level of all Fire", 1, true) then
+		if have[19125] then fix[#fix + 1] = "5% reduced Spell Damage" fix[#fix + 1] = "5% increased Cast Speed" end
+		if have[35324] then fix[#fix + 1] = "+1 to Level of all Fire Skills" end
+		if have[46300] then fix[#fix + 1] = "8% increased Fire Damage" end
+	end
+	if #fix > 0 then
+		local cfg = build.configTab
+		table.insert(cfg.configSets[cfg.activeConfigSetId].customModsList, { title = "Patch 1.0.1", enabled = true, text = table.concat(fix, "\n") })
+		cfg:BuildModList()
+	end
+	build.buildFlag = true
+	runCallback("OnFrame")
+end
+
+local function newTree(root, t)                  -- Iva's 20 div tree on this character, or nil when it does not apply
+	local tree, items
+	for _, c in ipairs(root) do if c.elem == "Tree" then tree = c elseif c.elem == "Items" then items = c end end
+	local specs = kids(tree, "Spec")
+	local s = specs[math.min(tonumber(tree.attrib.activeSpec) or 1, #specs)]
+	local have, n = ids(s.attrib.nodes), 0
+	for _, id in ipairs(t.base) do if have[id] then n = n + 1 end end
+	if n < 0.8 * #t.base or not have[t.socket] or have["35324"] or have["19955"] then return end
+	for _, id in ipairs(t.drop) do have[id] = nil end
+	for _, id in ipairs(t.add) do have[id] = true end
+	local list = {}
+	for id in pairs(have) do list[#list + 1] = id end
+	s.attrib.nodes = table.concat(list, ",")
+	table.insert(items, 1, { elem = "Item", attrib = { id = "9001" }, "\n" .. t.jewel .. "\n" })
+	local box = kids(s, "Sockets")[1]
+	if not box then box = { elem = "Sockets", attrib = {} } s[#s + 1] = box end
+	local old
+	for _, x in ipairs(kids(box, "Socket")) do if x.attrib.nodeId == t.socket then old = x end end
+	if not old then
+		box[#box + 1] = { elem = "Socket", attrib = { nodeId = t.socket, itemId = "9001" } }
+	else
+		for i = #box, 1, -1 do if type(box[i]) == "table" and box[i].attrib.nodeId == t.newSocket then table.remove(box, i) end end
+		box[#box + 1] = { elem = "Socket", attrib = { nodeId = t.newSocket, itemId = old.attrib.itemId } }
+		old.attrib.itemId = "9001"
+	end
+	return common.xml.ComposeXML(root)
+end
+
+function plan()
+	local xml, iva = __arg(1), json.decode(__arg(2))
+	local parsed, why = common.xml.ParseXML(xml)
+	local root = parsed and parsed[1]
+	if not root or root.elem ~= "PathOfBuilding2" and root.elem ~= "PathOfBuilding" then error("This is not a PoB build.", 0) end
+	local part = {}
+	for _, c in ipairs(root) do if type(c) == "table" then part[c.elem] = c end end
+	local group, level = nil, 0
+	for n, s in ipairs(kids(active(part.Skills, "SkillSet", "activeSkillSet"), "Skill")) do
+		for _, g in ipairs(kids(s, "Gem")) do
+			if not group and g.attrib.nameSpec == SKILL then group, level = n, tonumber(g.attrib.level) end
+		end
+	end
+	local items, worn = {}, {}
+	for _, i in ipairs(kids(part.Items, "Item")) do items[i.attrib.id] = text(i) end
+	for _, s in ipairs(kids(active(part.Items, "ItemSet", "activeItemSet"), "Slot")) do
+		if s.attrib.itemId ~= "0" then worn[s.attrib.name] = items[s.attrib.itemId] end
+	end
+	local out, tests = { tgt = {}, ups = {} }, {}
+	local errors = {}
+	local function add(kind, key, run) tests[#tests + 1] = { kind, key, run } end
+	local calc, isDark
+	local function stats(o) return { dps = isDark and o.TotalDPS or nil, ehp = o.TotalEHP, life = o.Life, mana = o.Mana } end
+	local function equip(slot, raw)
+		return function()
+			local item = new("Item"):Item(raw)
+			if not item.base then error("PoB does not know this item", 0) end
+			return calc({ repSlotName = slot, repItem = item })
+		end
+	end
+	local function withLine(slot, line) return function() return equip(slot, build.itemsTab.items[build.itemsTab.activeItemSet[slot].selItemId]:BuildRaw() .. "\n" .. line)() end end
+
+	local left, right = name(worn["Ring 1"] or ""), name(worn["Ring 2"] or "")
+	for _, k in ipairs { "wand", "shield", "helmet", "body", "ring1", "ring2", "gloves", "amulet", "belt", "boots" } do
+		local raw, slot = iva.gear[k], iva.slot[k]
+		if k == "ring2" and right == "Dream Fragments" then slot = "Ring 1" end      -- worn the other way round
+		if k == "ring1" and right == "Dream Fragments" then slot = "Ring 2" end
+		local has = raw and unique(raw) and (name(worn[slot] or "") == name(raw) or k == "ring1" and left == name(raw))
+		if raw and not has then add("tgt", k, equip(slot, raw)) end
+	end
+	local other = right == "Dream Fragments" and "Ring 1" or "Ring 2"
+	for k, up in pairs(iva.ups) do
+		local slot, raw = up[1], up[2]
+		if k == "r2" and right == "Dream Fragments" then slot = "Ring 2" end
+		if not (unique(raw) and name(worn[slot] or "") == name(raw)) then add("ups", k, equip(slot, raw)) end
+	end
+	if worn[other] and not unique(worn[other]) then add("ups", "ess", withLine(other, "5% increased maximum Mana")) end
+	if group then
+		if worn["Weapon 1"] and not worn["Weapon 1"]:find("Soul Core of Malediction", 1, true) then add("ups", "vaa", withLine("Weapon 1", "+1 to Level of all Curse Skills")) end
+		if level < 20 then
+			add("ups", "g20", function()
+				local g = build.skillsTab.socketGroupList[group]
+				for _, gem in ipairs(g.gemList) do if gem.nameSpec == SKILL then gem.level = 20 end end
+				build.skillsTab:ProcessSocketGroup(g)
+				local o = calc({})
+				for _, gem in ipairs(g.gemList) do if gem.nameSpec == SKILL then gem.level = level end end
+				build.skillsTab:ProcessSocketGroup(g)
+				return o
+			end)
+		end
+		local tree = newTree(root, iva.tree)
+		if tree then add("ups", "u20", function() load(tree, group) return build.calcsTab:GetMiscCalculator()({}) end) end   -- last: it replaces the build
+	end
+
+	__tell(0, #tests + 1)
+	load(xml, group)
+	local main = build.calcsTab.mainEnv.player.mainSkill
+	isDark = group and main and main.activeEffect.grantedEffect.name == DAMAGE
+	calc = build.calcsTab:GetMiscCalculator()
+	local base = stats(calc({}))
+	__tell(1, #tests + 1)
+	local round = function(x) return math.floor(x + 0.5) end
+	for n, t in ipairs(tests) do
+		local ok, o = pcall(t[3])
+		if ok then
+			local a = stats(o)
+			local dps = a.dps and base.dps and base.dps > 0 and round(a.dps / base.dps * 100 - 100) or nil
+			if t[1] == "tgt" or dps then out[t[1]][t[2]] = { dps or json.null, round(a.ehp / base.ehp * 100 - 100), round(a.mana - base.mana) } end
+		else
+			errors[#errors + 1] = t[2] .. ": " .. tostring(o):sub(1, 200)
+		end
+		__tell(n + 1, #tests + 1)
+	end
+	local b = part.Build.attrib
+	return json.encode({ class = b.ascendClassName ~= "None" and b.ascendClassName or b.className, level = tonumber(b.level), dps = base.dps, ehp = base.ehp, life = base.life, mana = base.mana,
+		gains = { tgt = setmetatable(out.tgt, { __jsontype = "object" }), ups = setmetatable(out.ups, { __jsontype = "object" }) }, errors = setmetatable(errors, { __jsontype = "array" }) })
+end
